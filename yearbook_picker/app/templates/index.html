@@ -47,7 +47,9 @@
         <input id="face-name" list="roster-options" placeholder="输入或选择姓名">
         <datalist id="roster-options"></datalist>
       </label>
-      <span class="hint">在图上拖拽即可画框；也可在右侧表格直接改坐标。</span>
+      <button id="btn-replace" type="button" class="ghost">换入修图版 PNG…</button>
+      <input type="file" id="replace-input" accept="image/png" hidden>
+      <span class="hint">在图上拖拽即可画框；也可在右侧表格直接改坐标。修图版须与原图同取景、宽高比一致，框会自动按新尺寸换算，校验不过则取消换图。</span>
     </div>
     <div class="editor-body">
       <div class="canvas-wrap">

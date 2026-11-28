@@ -14,6 +14,8 @@
     tabs: $("#image-tabs"),
     mode: $("#mode-select"),
     faceName: $("#face-name"),
+    btnReplace: $("#btn-replace"),
+    replaceInput: $("#replace-input"),
     canvas: $("#canvas"),
     canvasEmpty: $("#canvas-empty"),
     faceTable: $("#face-table tbody"),
@@ -49,10 +51,12 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (res.status === 410 || res.status === 409) {
+      // 422 = replacement validation failed on purpose; keep the page state
+      // and let the caller surface the box-level problems.
+      if ((res.status === 410 || res.status === 409) && res.status !== 422) {
         await refresh("当前页面状态已过期，已自动刷新。");
       }
-      throw new Error(data.error || `请求失败 (${res.status})`);
+      throw new Error(data.error || `请求失败 (${res.status})`, { cause: { status: res.status, data } });
     }
     if (data.token) {
       state.payload = data;
@@ -97,9 +101,11 @@
     els.tabs.innerHTML = images
       .map((im) => {
         const active = im.id === state.selectedImageId ? "active" : "";
+        const rev = im.revision > 1 ? `<small class="rev-badge" title="已换入修图版 ${im.revision - 1} 次">修图×${im.revision - 1}</small>` : "";
         return `<li class="${active}" data-id="${im.id}">
           <span class="tab-name">${escapeHtml(im.filename)}</span>
           <small>${im.width}×${im.height}</small>
+          ${rev}
           <button type="button" data-del="${im.id}" title="删除">×</button>
         </li>`;
       })
@@ -119,7 +125,8 @@
       const img = new Image();
       img.dataset.id = image.id;
       img.onload = drawCanvas;
-      img.src = `/api/raw/${image.id}`;
+      // revision busts the browser cache after a retouched replacement
+      img.src = `/api/raw/${image.id}?v=${image.revision || 1}`;
       state.imageEl = img;
     } else {
       drawCanvas();
@@ -364,6 +371,46 @@
       state.selectedImageId = li.dataset.id;
       state.imageEl = null;
       render();
+    }
+  });
+
+  // ------------------------------------------------------------------ //
+  // retouched-photo replacement
+  // ------------------------------------------------------------------ //
+  els.btnReplace.addEventListener("click", () => {
+    if (!currentImage()) { toast("请先选中一张合照。", true); return; }
+    els.replaceInput.value = "";
+    els.replaceInput.click();
+  });
+
+  els.replaceInput.addEventListener("change", async () => {
+    const file = els.replaceInput.files[0];
+    els.replaceInput.value = "";
+    if (!file) return;
+    const image = currentImage();
+    if (!image) return;
+    const form = new FormData();
+    form.append("image", file);
+    try {
+      const data = await api(`/api/images/${image.id}/replace`, {
+        method: "POST", body: form,
+      });
+      // force the canvas to reload the new bytes even for the same image id
+      state.imageEl = null;
+      const updated = data.state.images.find((im) => im.id === image.id);
+      state.selectedImageId = image.id;
+      render();
+      toast(`已换入修图版（${updated.width}×${updated.height}），框已按新尺寸换算。`);
+    } catch (err) {
+      if (err.cause?.status === 422 && Array.isArray(err.cause.data?.problems)) {
+        const reasons = err.cause.data.problems.map((p) => `· ${p.reason}`);
+        toast(`${err.message}\n${reasons.join("\n")}`, true);
+      } else if (err.cause?.status === 409) {
+        toast(`${err.message} 已自动刷新页面。`, true);
+      } else {
+        toast(err.message, true);
+      }
+      drawCanvas();
     }
   });
 

@@ -63,7 +63,7 @@ def build_solution_zip(store, state: dict, solution: list[dict], token: str) -> 
         for index, entry in enumerate(ordered, start=1):
             image = images[entry["image_id"]]
             crop = next(c for c in image["crops"] if c["id"] == entry["crop_id"])
-            png = render_crop_png(store.image_path(entry["image_id"]), crop)
+            png = render_crop_png(store.upload_path(image), crop)
             label = safe_filename("-".join(entry["names"]))
             fname = f"{index:02d}_{label}.png"
             zf.writestr(fname, png)
@@ -167,13 +167,15 @@ def generate_sample(store) -> dict:
     state: dict = {"roster": list(spec["roster"]), "images": []}
     for photo in spec["photos"]:
         image_id = store.new_id("img")
-        path = store.image_path(image_id)
+        path = store.image_path(image_id, 1)
         _make_photo(path, tuple(photo["size"]), photo["faces"])
         with Image.open(path) as im:
             width, height = im.size
         state["images"].append({
             "id": image_id,
             "filename": photo["filename"],
+            "file": store.image_filename(image_id, 1),
+            "revision": 1,
             "width": width,
             "height": height,
             "faces": [{"id": store.new_id("face"), **f} for f in photo["faces"]],

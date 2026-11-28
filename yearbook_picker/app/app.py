@@ -8,6 +8,7 @@ from flask import (Flask, abort, jsonify, render_template, request, send_file,
 from PIL import Image
 
 from . import imaging
+from .replace import ReplacementError, plan_replacement
 from .solver import MAX_CROPS_PER_IMAGE, MAX_IMAGES, summarize, valid_rect
 from .storage import Store
 
@@ -18,13 +19,17 @@ def create_app(store: Store | None = None) -> Flask:
     store = store or Store()
 
     class ApiError(Exception):
-        def __init__(self, message: str, status: int = 400):
+        def __init__(self, message: str, status: int = 400, extra: dict | None = None):
             super().__init__(message)
             self.status = status
+            self.extra = extra
 
     @app.errorhandler(ApiError)
     def _api_error(err: ApiError):
-        return jsonify({"error": str(err)}), err.status
+        payload = {"error": str(err)}
+        if err.extra:
+            payload.update(err.extra)
+        return jsonify(payload), err.status
 
     # ------------------------------------------------------------------ #
     # helpers
@@ -119,9 +124,12 @@ def create_app(store: Store | None = None) -> Flask:
             except (OSError, ValueError) as exc:
                 raise ApiError(f"无法解析 PNG：{exc}")
             image_id = store.new_id("img")
-            store.image_path(image_id).write_bytes(blob)
+            revision = 1
+            store.write_image_file(image_id, revision, blob)
             state["images"].append({
                 "id": image_id, "filename": upload.filename,
+                "file": store.image_filename(image_id, revision),
+                "revision": revision,
                 "width": width, "height": height,
                 "faces": [], "crops": [],
             })
@@ -137,11 +145,104 @@ def create_app(store: Store | None = None) -> Flask:
             if image is None:
                 raise ApiError("图片不存在", 404)
             state["images"] = [im for im in state["images"] if im["id"] != image_id]
-            path = store.image_path(image_id)
+            path = store.upload_path(image)
             if path.exists():
                 path.unlink()
             store.save_state(state)
+            store.garbage_collect_images()
         return _json_state("照片已删除")
+
+    # ------------------------------------------------------------------ #
+    # photo replacement (retouched version of the same framing)
+    # ------------------------------------------------------------------ #
+    def _parse_png(upload) -> tuple[bytes, int, int]:
+        if upload is None or not upload.filename:
+            raise ApiError("缺少图片文件")
+        if not upload.filename.lower().endswith(".png"):
+            raise ApiError("仅支持 PNG 文件")
+        blob = upload.read()
+        try:
+            with Image.open(io.BytesIO(blob)) as im:
+                if im.format != "PNG":
+                    raise ApiError("文件不是有效的 PNG 图片")
+                new_w, new_h = im.size
+        except (OSError, ValueError) as exc:
+            raise ApiError(f"无法解析 PNG：{exc}")
+        return blob, new_w, new_h
+
+    @app.post("/api/images/<image_id>/replace")
+    def replace_image(image_id: str):
+        _require_token(request)
+        upload = request.files.get("image")
+        # Parse the upload AND run the geometric validation outside the lock:
+        # roster saves and edits on other photos must not wait for either.
+        blob, new_w, new_h = _parse_png(upload)
+        snapshot = store.load_state()
+        snapshot_image = store.find_image(snapshot, image_id)
+        if snapshot_image is None:
+            raise ApiError("图片不存在", 404)
+        try:
+            plan = plan_replacement(snapshot_image, new_w, new_h)
+        except ReplacementError as exc:
+            raise ApiError(exc.message, 422, {"problems": exc.problems})
+
+        with store.lock:
+            # Re-check inside the lock: the photo or its annotations may have
+            # changed while we were reading/validating (another tab / client).
+            _, current_token, _ = _view()
+            request_token = request.headers.get("X-State-Token")
+            if not request_token or request_token != current_token:
+                raise ApiError(
+                    "这张照片或它的标注在换图过程中已被修改，已取消换图，请刷新页面后重试。",
+                    409)
+
+            state = store.load_state()
+            image = store.find_image(state, image_id)
+            if image is None:
+                raise ApiError("图片不存在", 404)
+            # Token equality means the state (and this image) is unchanged, so
+            # the plan computed outside the lock still applies; re-run it as a
+            # cheap defensive check against any same-token in-place tampering.
+            try:
+                plan = plan_replacement(image, new_w, new_h)
+            except ReplacementError as exc:
+                raise ApiError(exc.message, 422, {"problems": exc.problems})
+
+            # Commit sequence: write the new immutable file, then atomically
+            # swap state.json to point at it. A crash at any point leaves only
+            # a coherent old-old or new-new pair on disk.
+            new_revision = int(image.get("revision", 1)) + 1
+            new_file = store.image_filename(image_id, new_revision)
+            old_file = image.get("file")
+            try:
+                store.write_image_file(image_id, new_revision, blob)
+
+                image["file"] = new_file
+                image["revision"] = new_revision
+                image["width"] = plan["width"]
+                image["height"] = plan["height"]
+                image["faces"] = plan["faces"]
+                image["crops"] = plan["crops"]
+                store.save_state(state)
+            except OSError as exc:
+                # Either the new file or the state swap failed to write.
+                # state.json was never swapped, so the committed image and
+                # boxes stay untouched; GC removes any staged orphan later.
+                store.garbage_collect_images()
+                raise ApiError(f"写入失败，已保留原图和原框：{exc}", 500)
+
+            # Best-effort cleanup of the now-unreferenced old file. If this
+            # fails (or the process dies first), startup GC removes it.
+            if old_file and old_file != new_file:
+                old_path = store.uploads_dir / old_file
+                try:
+                    if old_path.exists():
+                        old_path.unlink()
+                        store._fsync_dir(store.uploads_dir)
+                except OSError:
+                    pass
+            store.garbage_collect_images()
+        return _json_state("已换入修图版，人脸框与候选裁切框已按新尺寸换算")
 
     # ------------------------------------------------------------------ #
     # faces
@@ -270,11 +371,9 @@ def create_app(store: Store | None = None) -> Flask:
     def reset_all():
         _require_token(request)
         with store.lock:
-            for image in store.load_state().get("images", []):
-                path = store.image_path(image["id"])
-                if path.exists():
-                    path.unlink()
+            store.clear_uploads()
             store.save_state({"roster": [], "images": []})
+            store.garbage_collect_images()
         return _json_state("已清空全部素材")
 
     # ------------------------------------------------------------------ #
@@ -293,7 +392,7 @@ def create_app(store: Store | None = None) -> Flask:
         image = store.find_image(state, image_id)
         if image is None:
             abort(404)
-        path = store.image_path(image_id)
+        path = store.upload_path(image)
         if not path.exists():
             abort(404)
         return send_file(path, mimetype="image/png")
@@ -308,7 +407,7 @@ def create_app(store: Store | None = None) -> Flask:
         if crop is None:
             abort(404)
         try:
-            png = imaging.render_crop_png(store.image_path(image_id), crop)
+            png = imaging.render_crop_png(store.upload_path(image), crop)
         except ValueError:
             abort(400)
         return send_file(io.BytesIO(png), mimetype="image/png")

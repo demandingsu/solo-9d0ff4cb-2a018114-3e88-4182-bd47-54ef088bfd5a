@@ -184,7 +184,7 @@ class SampleTests(unittest.TestCase):
             self.assertTrue(invalid)
             # sample photo files really exist on disk as PNGs
             for im in state["images"]:
-                self.assertTrue(store.image_path(im["id"]).exists())
+                self.assertTrue(store.upload_path(im).exists())
 
     def test_sample_spec_dimensions(self):
         spec = sample_spec()
